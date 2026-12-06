@@ -24,14 +24,36 @@ class CollectionPaused(RuntimeError):
 
 
 class RequestControl:
-    def __init__(self, directory: Path, minimum_delay=3.0):
+    GLOBAL_TRIPWIRE_HOSTS = 5
+    GLOBAL_TRIPWIRE_WINDOW_SECONDS = 3600
+
+    def __init__(self, directory: Path, minimum_delay=3.0, *,
+                 global_tripwire_hosts=GLOBAL_TRIPWIRE_HOSTS,
+                 global_tripwire_window_seconds=GLOBAL_TRIPWIRE_WINDOW_SECONDS):
         self.directory = directory
         self.minimum_delay = max(3.0, float(minimum_delay))
+        self.global_tripwire_hosts = int(global_tripwire_hosts)
+        self.global_tripwire_window_seconds = float(global_tripwire_window_seconds)
         directory.mkdir(parents=True, exist_ok=True)
 
     def host_hold_path(self, host: str) -> Path:
         safe = ''.join(c if c.isalnum() or c in '.-' else '_' for c in host.lower())
         return self.directory / 'host_holds' / f'{safe}.json'
+
+    def _recent_held_hosts(self, now_ts: float) -> list[str]:
+        hold_dir = self.directory / 'host_holds'
+        if not hold_dir.is_dir():
+            return []
+        cutoff = now_ts - self.global_tripwire_window_seconds
+        recent = []
+        for path in sorted(hold_dir.glob('*.json')):
+            try:
+                data = json.loads(path.read_text())
+            except (OSError, ValueError):
+                continue
+            if float(data.get('observed_at') or 0) >= cutoff:
+                recent.append(str(data.get('host') or path.stem))
+        return recent
 
     def request(self, get, url, *, crawl_delay=0, **kwargs):
         """Hold the request lease through the response and persist per-host pressure stops."""
@@ -67,13 +89,29 @@ class RequestControl:
             challenge = bool(response.headers.get('cf-mitigated') == 'challenge' or
                              response.headers.get('x-amzn-waf-action'))
             if pressure or challenge:
+                now_ts = time.time()
                 host_hold.parent.mkdir(parents=True, exist_ok=True)
                 temp = host_hold.with_suffix('.tmp')
                 temp.write_text(json.dumps({'reason': 'http_pressure_or_challenge',
                     'host': host, 'url': url, 'http_status': response.status_code,
-                    'observed_at': time.time(),
+                    'observed_at': now_ts,
                     'retry_after_seconds': parse_retry_after(response.headers.get('retry-after'))}))
                 temp.replace(host_hold)
+                recent_hosts = self._recent_held_hosts(now_ts)
+                if self.global_tripwire_hosts > 0 and len(recent_hosts) >= self.global_tripwire_hosts:
+                    gtemp = pause.with_suffix('.tmp')
+                    gtemp.write_text(json.dumps({
+                        'reason': 'multi_host_pressure_tripwire',
+                        'hosts': recent_hosts,
+                        'trigger_url': url,
+                        'http_status': response.status_code,
+                        'observed_at': now_ts,
+                        'window_seconds': self.global_tripwire_window_seconds,
+                    }))
+                    gtemp.replace(pause)
+                    raise CollectionPaused(
+                        f'Multi-host pressure tripwire ({len(recent_hosts)} hosts): review {pause}',
+                        response=response)
                 raise CollectionPaused(f'HTTP {response.status_code}: {url}; review {host_hold}',
                                        response=response)
             return response

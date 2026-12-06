@@ -87,6 +87,13 @@ def test_shared_pressure_pause_retains_status_headers_and_never_retries(tmp_path
     client.download(other, tmp_path/'other.pdf')
     assert len(calls) == 2
     assert (tmp_path/'control/host_holds/other.edu.json').exists()
+    # Tripping 5 distinct hosts within the window escalates to a global pause.json.
+    for i in range(3, 6):
+        client.download(GatherItem(f'id{i}', f'host{i}.edu', f'https://host{i}.edu/lr/1/', ''), tmp_path/f'h{i}.pdf')
+    assert (tmp_path/'control/pause.json').exists()
+    sixth = client.download(GatherItem('id6', 'host6.edu', 'https://host6.edu/lr/1/', ''), tmp_path/'h6.pdf')
+    assert len(calls) == 5
+    assert sixth.http_status == 0
 
 
 def test_browser_profile_impersonates_but_keeps_research_header(monkeypatch):
