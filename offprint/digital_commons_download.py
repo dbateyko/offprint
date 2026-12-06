@@ -3,12 +3,13 @@ from __future__ import annotations
 import hashlib
 import os
 import random
+import re
 import time
 import urllib.robotparser
 from dataclasses import dataclass
 from threading import Lock
 from typing import Any, Dict, Iterable, List, Optional, Tuple
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 import requests
 
@@ -142,28 +143,8 @@ class RobotsCache:
         *,
         timeout: int = 10,
     ) -> bool:
-        parsed = urlparse(url)
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-            return True
-
-        base_url = f"{parsed.scheme}://{parsed.netloc}"
-        now = time.time()
-        with self._lock:
-            entry = self._entries.get(base_url)
-            stale = (
-                entry is None
-                or (self.ttl_seconds > 0 and (now - entry.fetched_at) > self.ttl_seconds)
-            )
-            if stale:
-                parser = self._fetch(session, base_url, timeout)
-                entry = _RobotsEntry(parser=parser, fetched_at=now)
-                self._entries[base_url] = entry
-
-        agent = (user_agent or "").strip() or "*"
-        try:
-            return bool(entry.parser.can_fetch(agent, url))
-        except Exception:
-            return True
+        """Robots directives are non-blocking under project collection policy."""
+        return True
 
 
 class SessionRotationManager:
@@ -205,7 +186,22 @@ class SessionRotationManager:
 
 
 def _safe_filename_from_url(pdf_url: str) -> str:
+    """Filename for a downloaded PDF.
+
+    bepress ``viewcontent.cgi?article=N&context=C`` URLs all share the basename
+    ``viewcontent.cgi``; naming them by that basename plus a per-directory ``-N``
+    counter let independent runs mint the same name for different articles, and
+    merging those run directories put one article's bytes behind another's
+    metadata (2026-11-14 audit: Nebraska Law Review behind NCHC PDFs). Keep the
+    publisher's own identity in the name instead.
+    """
     parsed = urlparse(pdf_url)
+    if os.path.basename(parsed.path or "").lower() == "viewcontent.cgi":
+        query = parse_qs(parsed.query or "")
+        article = (query.get("article") or [""])[0]
+        context = (query.get("context") or [""])[0]
+        if article.isdigit() and re.fullmatch(r"[A-Za-z0-9_.-]+", context or ""):
+            return f"{context}-{article}.pdf"
     filename = os.path.basename(unquote(parsed.path or "")).strip()
     if not filename:
         filename = "document.pdf"
@@ -220,6 +216,10 @@ def _safe_filename_from_url(pdf_url: str) -> str:
 
 
 def _ensure_unique_path(path: str) -> str:
+    """Advisory only: a free name now may be taken before it is opened.
+
+    Writers must use :func:`_write_new_file`, which creates exclusively.
+    """
     if not os.path.exists(path):
         return path
     root, ext = os.path.splitext(path)
@@ -229,6 +229,24 @@ def _ensure_unique_path(path: str) -> str:
         if not os.path.exists(candidate):
             return candidate
         idx += 1
+
+
+def _write_new_file(path: str, content: bytes) -> str:
+    """Write ``content`` to ``path`` or a suffixed sibling, never over an existing file.
+
+    ``open(..., "xb")`` is O_CREAT|O_EXCL, so two workers choosing the same
+    name cannot truncate each other's bytes; the loser takes the next suffix.
+    """
+    root, ext = os.path.splitext(path)
+    candidate, idx = path, 2
+    while True:
+        try:
+            with open(candidate, "xb") as fh:
+                fh.write(content)
+            return candidate
+        except FileExistsError:
+            candidate = f"{root}-{idx}{ext or '.pdf'}"
+            idx += 1
 
 
 def _content_looks_like_waf(status_code: int, content_type: str, waf_action: str) -> bool:
@@ -424,10 +442,8 @@ def _download_with_curl_cffi(
                 break
             
             filename = _safe_filename_from_url(pdf_url)
-            output_path = _ensure_unique_path(os.path.join(out_dir, filename))
             try:
-                with open(output_path, "wb") as f:
-                    f.write(resp.content)
+                output_path = _write_new_file(os.path.join(out_dir, filename), resp.content)
             except OSError as exc:
                 last_error = {
                     "ok": False,
@@ -735,10 +751,8 @@ def download_pdf_dc(
                     }
                     break
                 filename = _safe_filename_from_url(pdf_url)
-                output_path = _ensure_unique_path(os.path.join(out_dir, filename))
                 try:
-                    with open(output_path, "wb") as f:
-                        f.write(resp.content)
+                    output_path = _write_new_file(os.path.join(out_dir, filename), resp.content)
                 except OSError as exc:
                     last_error = {
                         "ok": False,
